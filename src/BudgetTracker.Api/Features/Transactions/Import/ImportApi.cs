@@ -52,14 +52,20 @@ public static class ImportApi
                 var enhancedDescriptions = await enhancer.EnhanceDescriptionsAsync(
                     descriptions, account, userId, sessionHash);
 
+                // Build a lookup from normalized original description -> enhancement
+                var enhancementLookup = enhancedDescriptions
+                    .ToDictionary(e => e.OriginalDescription.Trim().ToLowerInvariant());
+
                 foreach (var transaction in transactions)
                 {
-                    var enhancement = enhancedDescriptions.FirstOrDefault(e =>
-                        e.OriginalDescription == transaction.Description);
-
-                    if (enhancement != null)
+                    var key = transaction.Description?.Trim().ToLowerInvariant() ?? string.Empty;
+                    if (enhancementLookup.TryGetValue(key, out var enhancement))
                     {
                         transaction.Description = enhancement.EnhancedDescription;
+                        if (!string.IsNullOrEmpty(enhancement.SuggestedCategory))
+                        {
+                            transaction.Category = SanitizeCategory(enhancement.SuggestedCategory);
+                        }
                     }
 
                     transaction.ImportSessionHash = sessionHash;
@@ -68,8 +74,40 @@ public static class ImportApi
                 await context.Transactions.AddRangeAsync(transactions);
                 await context.SaveChangesAsync();
 
-                var enhancementResults = await ProcessEnhancementsAsync(
-                    enhancer, transactions, account, userId, sessionHash);
+                // Build enhancement results from the previously obtained enhancedDescriptions
+                var enhancementResults = new List<TransactionEnhancementResult>();
+                for (var i = 0; i < transactions.Count; i++)
+                {
+                    var t = transactions[i];
+                    var key = t.Description?.Trim().ToLowerInvariant() ?? string.Empty;
+
+                    if (enhancementLookup.TryGetValue(key, out var enhancement))
+                    {
+                        enhancementResults.Add(new TransactionEnhancementResult
+                        {
+                            TransactionId = t.Id,
+                            ImportSessionHash = sessionHash,
+                            TransactionIndex = i,
+                            OriginalDescription = enhancement.OriginalDescription,
+                            EnhancedDescription = enhancement.EnhancedDescription,
+                            SuggestedCategory = string.IsNullOrEmpty(enhancement.SuggestedCategory) ? null : SanitizeCategory(enhancement.SuggestedCategory),
+                            ConfidenceScore = enhancement.ConfidenceScore
+                        });
+                    }
+                    else
+                    {
+                        enhancementResults.Add(new TransactionEnhancementResult
+                        {
+                            TransactionId = t.Id,
+                            ImportSessionHash = sessionHash,
+                            TransactionIndex = i,
+                            OriginalDescription = t.Description,
+                            EnhancedDescription = t.Description,
+                            SuggestedCategory = null,
+                            ConfidenceScore = 0.0
+                        });
+                    }
+                }
 
                 result = CreateImportResult(result, sessionHash, enhancementResults);
             }
@@ -169,18 +207,47 @@ public static class ImportApi
         ITransactionEnhancer enhancementService, List<Transaction> transactions,
         string account, string userId, string importSessionHash)
     {
-        var descriptions = transactions.Select(t => t.Description).ToList();
+        var descriptions = transactions.Select(t => t.Description).Distinct().ToList();
         var enhancements = await enhancementService.EnhanceDescriptionsAsync(descriptions, account, userId, importSessionHash);
 
-        return enhancements.Select((enhancement, index) => new TransactionEnhancementResult
+        // Normalize enhancements into a lookup for mapping back to each transaction (handles duplicates)
+        var enhancementLookup = enhancements.ToDictionary(e => e.OriginalDescription.Trim().ToLowerInvariant());
+
+        var results = new List<TransactionEnhancementResult>();
+        for (var i = 0; i < transactions.Count; i++)
         {
-            TransactionId = transactions[index].Id,
-            ImportSessionHash = importSessionHash,
-            TransactionIndex = index,
-            OriginalDescription = enhancement.OriginalDescription,
-            EnhancedDescription = enhancement.EnhancedDescription,
-            ConfidenceScore = enhancement.ConfidenceScore
-        }).ToList();
+            var t = transactions[i];
+            var key = t.Description?.Trim().ToLowerInvariant() ?? string.Empty;
+
+            if (enhancementLookup.TryGetValue(key, out var enhancement))
+            {
+                results.Add(new TransactionEnhancementResult
+                {
+                    TransactionId = t.Id,
+                    ImportSessionHash = importSessionHash,
+                    TransactionIndex = i,
+                    OriginalDescription = enhancement.OriginalDescription,
+                    EnhancedDescription = enhancement.EnhancedDescription,
+                    SuggestedCategory = string.IsNullOrEmpty(enhancement.SuggestedCategory) ? null : SanitizeCategory(enhancement.SuggestedCategory),
+                    ConfidenceScore = enhancement.ConfidenceScore
+                });
+            }
+            else
+            {
+                results.Add(new TransactionEnhancementResult
+                {
+                    TransactionId = t.Id,
+                    ImportSessionHash = importSessionHash,
+                    TransactionIndex = i,
+                    OriginalDescription = t.Description,
+                    EnhancedDescription = t.Description,
+                    SuggestedCategory = null,
+                    ConfidenceScore = 0.0
+                });
+            }
+        }
+
+        return results;
     }
 
     private static ImportResult CreateImportResult(
@@ -199,4 +266,42 @@ public static class ImportApi
             Enhancements = enhancementResults
         };
     }
+    // Map incoming AI category suggestions to the allowed taxonomy. Default to "Other" when unknown or empty.
+    private static string SanitizeCategory(string suggested)
+    {
+        if (string.IsNullOrWhiteSpace(suggested)) return "Other";
+
+        var normalized = suggested.Trim().ToLowerInvariant();
+
+        var allowed = new[]
+        {
+            "shopping", "groceries", "food & drink", "entertainment", "gas & fuel",
+            "utilities", "transportation", "healthcare", "transfer", "cash & atm",
+            "technology", "subscriptions", "travel", "education", "other"
+        };
+
+        // Direct match
+        var match = allowed.FirstOrDefault(a => a == normalized);
+        if (match != null) return ToTitleCase(match);
+
+        // Fuzzy match: check startswith/contains for common keywords
+        if (normalized.Contains("amazon") || normalized.Contains("market")) return "Shopping";
+        if (normalized.Contains("groc") || normalized.Contains("supermarket") || normalized.Contains("grocery")) return "Groceries";
+        if (normalized.Contains("starbuck") || normalized.Contains("coffee") || normalized.Contains("cafe") || normalized.Contains("restaurant")) return "Food & Drink";
+        if (normalized.Contains("netflix") || normalized.Contains("subscription") || normalized.Contains("spotify")) return "Subscriptions";
+        if (normalized.Contains("shell") || normalized.Contains("esso") || normalized.Contains("petrol") || normalized.Contains("gas")) return "Gas & Fuel";
+        if (normalized.Contains("vodafone") || normalized.Contains("telecom") || normalized.Contains("direct debit") || normalized.Contains("dd ")) return "Utilities";
+        if (normalized.Contains("uber") || normalized.Contains("lyft") || normalized.Contains("taxi") || normalized.Contains("bus") || normalized.Contains("train")) return "Transportation";
+        if (normalized.Contains("transfer") || normalized.Contains("trf ") || normalized.Contains("mb way")) return "Transfer";
+
+        // Default fallback
+        return "Other";
+    }
+
+    private static string ToTitleCase(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return s;
+        return System.Threading.Thread.CurrentThread.CurrentCulture.TextInfo.ToTitleCase(s);
+    }
+
 }
